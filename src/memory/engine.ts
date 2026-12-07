@@ -38,7 +38,37 @@ export const engineState = reactive({
   running: false,
   lastError: '' as string,
   lastRunAt: 0,
+  /** 最近一次任务是被用户手动停止的(UI 据此不弹「失败」提示);每次新任务开始复位 */
+  stopped: false,
 });
+
+/** 用户手动停止生成时抛出;各 catch 据此区分「停止」与「失败」,停止不写 lastError。 */
+export class SummaryStoppedError extends Error {
+  constructor() {
+    super('已停止生成');
+    this.name = 'SummaryStoppedError';
+  }
+}
+
+// 当前在飞任务的中止器。busy 互斥保证同一时刻至多一个任务,故模块级单例足够。
+let runAbort: AbortController | null = null;
+
+function beginRun(): void {
+  runAbort = new AbortController();
+  engineState.stopped = false;
+}
+function endRun(): void {
+  runAbort = null;
+}
+
+/** 停止当前在飞的摘要/总结请求(转圈按钮点击)。批量补摘一并标记取消,不再继续后续块。 */
+export function stopSummary(): void {
+  if (batchState.running) batchState.cancelRequested = true;
+  if (runAbort && !runAbort.signal.aborted) {
+    engineState.stopped = true;
+    runAbort.abort();
+  }
+}
 
 /**
  * 单楼摘要状态(自动摘要/补摘/重摘共用;模块级单例,供 UI 跨「关窗重开」恢复对应楼层的转圈)。
@@ -63,9 +93,9 @@ export const batchState = reactive({
   cancelRequested: false, // 用户已点取消、等块边界生效
 });
 
-/** 请求取消正在进行的批量补摘(块边界生效,不打断进行中的块)。 */
+/** 取消正在进行的批量补摘:立即中止在飞请求,已落叶的楼保留。 */
 export function cancelBatchBackfill(): void {
-  if (batchState.running) batchState.cancelRequested = true;
+  stopSummary();
 }
 
 let busy = false;
@@ -963,17 +993,19 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
  *  - 未指派(空)→ 跟随主 API(requestViaMainApi → generateRaw,用主界面当前在用的 API,不带聊天历史)。
  * 主 API 也不可用(ST 无 generateRaw)时返回 error,调用方据此早退并写 lastError。
  */
+type Send = (messages: ChatMsg[], signal?: AbortSignal) => Promise<string>;
+
 function resolveSender(
   task: TaskType,
-): { send: (messages: ChatMsg[]) => Promise<string>; label: string } | { error: string } {
+): { send: Send; label: string } | { error: string } {
   const channel = getChannelForTask(task);
   if (channel) {
-    return { send: messages => requestCompletion(channel, messages), label: `渠道「${channel.name}」(${channel.model})` };
+    return { send: (messages, signal) => requestCompletion(channel, messages, { signal }), label: `渠道「${channel.name}」(${channel.model})` };
   }
   if (!mainApiAvailable()) {
     return { error: '未指派副 API 渠道,且当前主 API 不可用(请填好主 API 后重试,或为本任务单独指派渠道)' };
   }
-  return { send: messages => requestViaMainApi(messages), label: '主 API(主界面当前在用)' };
+  return { send: (messages, signal) => requestViaMainApi(messages, { signal }), label: '主 API(主界面当前在用)' };
 }
 
 /**
@@ -982,16 +1014,20 @@ function resolveSender(
  * 全部失败则抛出最后一次的错误,由调用方写 lastError。
  */
 async function sendAndParse<T>(
-  send: (messages: ChatMsg[]) => Promise<string>,
+  send: Send,
   messages: ChatMsg[],
   parse: (raw: string) => T,
 ): Promise<T> {
   const maxRetries = Math.max(0, apiSettings.summaryMaxRetries | 0);
+  // 用调用时的中止器:停止后既打断在飞请求,也不再进入重试
+  const signal = runAbort?.signal;
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) throw new SummaryStoppedError();
     try {
-      return parse(await send(messages));
+      return parse(await send(messages, signal));
     } catch (e) {
+      if (signal?.aborted) throw new SummaryStoppedError();
       lastErr = e;
       if (attempt < maxRetries) {
         console.log(`[柏宝书] 第 ${attempt + 1} 次尝试失败,重试:`, e instanceof Error ? e.message : String(e));
@@ -1132,7 +1168,7 @@ function applyLeafForFloor(
 async function summarizeFloorWork(
   chat: STMessage[],
   aiFloor: number,
-  sender: { send: (messages: ChatMsg[]) => Promise<string>; label: string },
+  sender: { send: Send; label: string },
   options: Pick<RunSummaryOptions, 'replaceLeaf' | 'onRequestStart'> = {},
 ): Promise<void> {
   const ctx = getContext();
@@ -1251,6 +1287,7 @@ async function runSummaryInner(aiFloor: number, options: RunSummaryOptions = {})
   console.log('[柏宝书] runSummary 即将发请求,', sender.label);
 
   busy = true;
+  beginRun();
   engineState.running = true;
   engineState.lastError = '';
   try {
@@ -1258,9 +1295,10 @@ async function runSummaryInner(aiFloor: number, options: RunSummaryOptions = {})
     // 摘要积累到阈值则触发总结
     if (options.checkResummary !== false) await checkResummary();
   } catch (e) {
-    engineState.lastError = e instanceof Error ? e.message : String(e);
+    if (!(e instanceof SummaryStoppedError)) engineState.lastError = e instanceof Error ? e.message : String(e);
   } finally {
     busy = false;
+    endRun();
     engineState.running = false;
   }
 }
@@ -1321,7 +1359,7 @@ export function planBatches(chat: STMessage[], floors: number[], maxChars: numbe
 async function summarizeBatchWork(
   chat: STMessage[],
   block: number[],
-  sender: { send: (messages: ChatMsg[]) => Promise<string>; label: string },
+  sender: { send: Send; label: string },
 ): Promise<void> {
   const ctx = getContext();
   if (!ctx) throw new Error('无 ST 上下文');
@@ -1420,7 +1458,7 @@ async function summarizeBatchWork(
  *    结构化数据交给后续正常的逐楼自动摘要补。
  *  - 块间串行 + 块内 AI 顺序维护时间单调,后块用前块落盘后的前情。
  *  - 某块解析失败(已含 summaryMaxRetries 次重试)→ 回退:对该块逐楼走单楼摘要(单楼路径仍产完整结构化数据),不中断整体。
- *  - 取消在块边界生效(不打断进行中的块)。
+ *  - 取消立即中止在飞请求;已落叶的楼保留,未完成的块留作待摘。
  * 全部完成后触发 checkResummary(连锁 L1/L2)+ 收尾(隐藏 + 注入)。
  */
 export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<BatchBackfillResult> {
@@ -1448,6 +1486,7 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
   console.log('[柏宝书] 批量补摘:', total, '楼 →', batches.length, '批,', sender.label);
 
   busy = true;
+  beginRun();
   engineState.running = true;
   engineState.lastError = '';
   // 批量状态(模块级单例)→ UI 跨关窗重开可恢复进度/取消
@@ -1463,6 +1502,7 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
       try {
         await summarizeBatchWork(chat, block, sender);
       } catch (e) {
+        if (e instanceof SummaryStoppedError) { cancelled = true; break; }
         // 整块失败(已含重试)→ 回退:逐楼单独摘。单楼也可能失败(写 lastError),失败楼留作待摘,不中断后续。
         console.log('[柏宝书] 批量块失败,回退逐楼:', e instanceof Error ? e.message : String(e));
         for (const f of block) {
@@ -1470,20 +1510,27 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
           try {
             await summarizeFloorWork(chat, f, sender);
           } catch (e2) {
+            if (e2 instanceof SummaryStoppedError) { cancelled = true; break; }
             engineState.lastError = e2 instanceof Error ? e2.message : String(e2);
           }
+        }
+        if (cancelled) {
+          done = floors.filter(f => leafValid(chat[f])).length;
+          batchState.done = done;
+          break;
         }
       }
       // 本块产出的已落叶楼计入进度(只数确实落上叶子的,失败楼不计)
       done = floors.filter(f => leafValid(chat[f])).length;
       batchState.done = done;
     }
-    // 连锁触发总结(可能跨多层),失败写 lastError 不影响已落叶子
-    await checkResummary();
+    // 连锁触发总结(可能跨多层),失败写 lastError 不影响已落叶子;用户已停止则不再发起
+    if (!cancelled) await checkResummary();
   } catch (e) {
-    engineState.lastError = e instanceof Error ? e.message : String(e);
+    if (!(e instanceof SummaryStoppedError)) engineState.lastError = e instanceof Error ? e.message : String(e);
   } finally {
     busy = false;
+    endRun();
     engineState.running = false;
     batchState.running = false;
     batchState.cancelRequested = false;
@@ -1657,8 +1704,8 @@ export async function checkResummary(): Promise<number> {
       refreshInjection();
       // 不 break:继续外层 for,上一层可能也攒够了 → 连锁压更高层
     } catch (e) {
-      engineState.lastError = e instanceof Error ? e.message : String(e);
-      return made; // 本层失败则停止连锁,下次再试
+      if (!(e instanceof SummaryStoppedError)) engineState.lastError = e instanceof Error ? e.message : String(e);
+      return made; // 本层失败/被停止则停止连锁,下次再试
     }
   }
   return made;
@@ -1726,7 +1773,7 @@ function collectSelectableNodes(chat: STMessage[]): Map<string, SelectableNode> 
  *  - 生成节点 auto=false 标手动。busy 互斥,收尾同 resummarizeNow + 隐藏/注入。
  * 返回 { made, error }:made=1 成功,0 未生成(error 说明原因)。
  */
-export async function summarizeSelected(nodeIds: string[]): Promise<{ made: number; error?: string }> {
+export async function summarizeSelected(nodeIds: string[]): Promise<{ made: number; error?: string; stopped?: boolean }> {
   if (!engineActiveHere()) return { made: 0, error: '插件未在当前聊天生效' };
   if (busy) return { made: 0, error: '正忙,请稍后再试' };
   if (nodeIds.length < 2) return { made: 0, error: '至少选择两条才能合并' };
@@ -1776,6 +1823,7 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
   const prompt = buildResummaryPrompt({ user: ctx.name1, char: ctx.name2, content, level });
 
   busy = true;
+  beginRun();
   engineState.running = true;
   engineState.lastError = '';
   try {
@@ -1814,10 +1862,12 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
     recomputeDerived();
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    if (e instanceof SummaryStoppedError) return { made: 0, stopped: true };
     engineState.lastError = msg;
     return { made: 0, error: msg };
   } finally {
     busy = false;
+    endRun();
     engineState.running = false;
   }
   await afterSummaryHideAndInject(chat);
@@ -1833,12 +1883,14 @@ export async function resummarizeNow(): Promise<number> {
   if (!engineActiveHere()) return 0;
   if (busy) return 0;
   busy = true;
+  beginRun();
   engineState.running = true;
   engineState.lastError = '';
   try {
     return await checkResummary();
   } finally {
     busy = false;
+    endRun();
     engineState.running = false;
   }
 }

@@ -22,7 +22,7 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import { getContext, type STMessage } from '@/st/context';
 import { toast } from '@/st/toast';
 import { getLeaf, leafValid, deleteLeafAt, editLeafFull, planContentById, describeVarOp } from '@/memory/apply';
-import { engineState, floorBackfillState, regenerateFloor, setFloorOmit, summarizeFloor } from '@/memory/engine';
+import { engineState, floorBackfillState, regenerateFloor, setFloorOmit, stopSummary, summarizeFloor } from '@/memory/engine';
 import { derivedMeta } from '@/memory/store';
 import { ui } from '@/state/ui';
 import type { LeafExtra, StoredDelta, ItemDelta, NpcDelta, ProtagonistDelta, ConditionPatch, VarOp, JsonValue } from '@/memory/types';
@@ -71,10 +71,11 @@ const summarizingHere = computed(() => {
     && floorBackfillState.floor === props.floor
     && floorBackfillState.chatId === chatId;
 });
-const summaryActionDisabled = computed(() => busy.value || engineState.running || omit.value);
+// 本楼正在生成时按钮保持可点:点转圈即停止生成
+const summaryActionDisabled = computed(() => !summarizingHere.value && (busy.value || engineState.running || omit.value));
 const summaryActionTitle = computed(() => {
+  if (summarizingHere.value) return `正在生成楼层 #${props.floor} 的摘要,点击停止`;
   if (omit.value) return '番外楼不参与摘要,请先取消番外';
-  if (summarizingHere.value) return `正在生成楼层 #${props.floor} 的摘要`;
   return valid.value ? `重新生成楼层 #${props.floor} 的摘要` : `生成楼层 #${props.floor} 的摘要`;
 });
 
@@ -645,6 +646,12 @@ async function toggleOmit() {
 }
 
 function requestSummary() {
+  if (summarizingHere.value) {
+    stopSummary();
+    regenerateConfirmOpen.value = false;
+    toast(`已停止生成楼层 #${props.floor} 的摘要`, 'info');
+    return;
+  }
   if (summaryActionDisabled.value) return;
   if (valid.value && leaf.value) {
     regenerateConfirmOpen.value = true;
@@ -656,6 +663,7 @@ function requestSummary() {
 async function generateMissingSummary() {
   if (summaryActionDisabled.value) return;
   await summarizeFloor(props.floor);
+  if (engineState.stopped) return;
   if (engineState.lastError) {
     toast(engineState.lastError, 'error');
     return;
@@ -673,6 +681,7 @@ async function confirmRegenerate() {
     toast(`楼层 #${props.floor} 摘要已重新生成`, 'success');
     return;
   }
+  if (engineState.stopped) return;
   toast(engineState.lastError || `楼层 #${props.floor} 重新摘要失败`, 'error');
 }
 
@@ -717,7 +726,10 @@ const groups = computed(() => [
           :disabled="summaryActionDisabled"
           @click.stop="requestSummary"
         >
-          <span v-if="summarizingHere" class="bbs-fp-spinner"></span>
+          <span v-if="summarizingHere" class="bbs-fp-spinner-wrap">
+            <span class="bbs-fp-spinner"></span>
+            <span class="bbs-fp-stop-dot" aria-hidden="true"></span>
+          </span>
           <Icon v-else name="search" />
         </button>
       </header>
@@ -1057,6 +1069,20 @@ const groups = computed(() => [
 }
 @keyframes bbs-fp-spin {
   to { transform: rotate(360deg); }
+}
+/* 转圈中心的小方块 = 停止提示;环在转、方块不转 */
+.bbs-fp-spinner-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.bbs-fp-stop-dot {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: currentColor;
 }
 .bbs-fp-card.is-expanded .bbs-fp-head {
   margin-bottom: 12px;

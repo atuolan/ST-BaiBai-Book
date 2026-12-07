@@ -4,7 +4,7 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { addSummary, appendOpToLatestLeaf, deleteLeafAt, deleteSummary, deleteSummarySubtrees, editLeafAt, editPlan, editSummary, invalidateSummaryAncestors } from '@/memory/apply';
 import { apiSettings } from '@/api/settings';
-import { batchBackfill, batchState, cancelBatchBackfill, engineState, floorBackfillState, isAiFloor, resummarizeNow, summarizeFloor, summarizeSelected, syncHiddenNow } from '@/memory/engine';
+import { batchBackfill, batchState, cancelBatchBackfill, engineState, floorBackfillState, isAiFloor, resummarizeNow, stopSummary, summarizeFloor, summarizeSelected, syncHiddenNow } from '@/memory/engine';
 import { estimateInjectionTokenBreakdown, refreshInjection, selectViewNodes, type ViewNode } from '@/memory/inject';
 import { compactTimeLabel, formatRange, splitTimeLabel } from '@/memory/timeTag';
 import { relativeTimeLabel, weekdayLabel } from '@/memory/timeRel';
@@ -222,6 +222,12 @@ const summarizingFloor = computed<number | null>(() => {
     : null;
 });
 function summarizeOne(floor: number) {
+  // 点正在转圈的那一楼 = 停止生成
+  if (summarizingFloor.value === floor) {
+    stopSummary();
+    toast(`已停止生成楼层 #${floor} 的摘要`, 'info');
+    return;
+  }
   if (engineState.running || summarizingFloor.value !== null) return;
   // 任务状态由 engine 的 floorBackfillState 维护;页面卸载/重开不会丢失。
   void summarizeFloor(floor);
@@ -229,7 +235,7 @@ function summarizeOne(floor: number) {
 
 /* ============ 批量补摘 ============
  * 把所有未摘楼层按内容量分块、逐块串行补摘:省 token(固定上下文按块分摊)+ 减请求数。
- * 先弹确认(显示待摘楼数),执行中显示进度 + 可取消(块边界生效)。
+ * 先弹确认(显示待摘楼数),执行中显示进度 + 可取消(立即中止在飞请求)。
  * 运行状态读 engine 的 batchState 单例(非组件本地 ref):关掉柏宝书窗口再重开,
  * 进度条与取消按钮能恢复——因为任务在 engine 里继续跑,关窗不取消。 */
 const batchConfirmOpen = ref(false);
@@ -271,13 +277,20 @@ const injectionTokenEstimate = computed(() => {
 });
 
 async function doResummarize() {
-  if (resummaryRunning.value || engineState.running) return;
+  // 运行中再点 = 停止
+  if (resummaryRunning.value) {
+    stopSummary();
+    return;
+  }
+  if (engineState.running) return;
   resummaryRunning.value = true;
   resummaryHint.value = '';
   try {
     const made = await resummarizeNow();
     // 有报错优先显示错误(如未指派总结渠道);否则按生成条数给反馈
-    if (engineState.lastError) {
+    if (engineState.stopped) {
+      resummaryHint.value = made > 0 ? `已停止,本次已生成 ${made} 条总结` : '已停止总结';
+    } else if (engineState.lastError) {
       resummaryHint.value = '';
     } else if (made > 0) {
       resummaryHint.value = `已生成 ${made} 条总结`;
@@ -616,7 +629,12 @@ const selectionSummary = computed(() => {
 const mergeConfirmOpen = ref(false);
 const merging = ref(false);
 function openMergeConfirm() {
-  if (!canMerge.value || merging.value || engineState.running) return;
+  // 合并进行中再点 = 停止
+  if (merging.value) {
+    stopSummary();
+    return;
+  }
+  if (!canMerge.value || engineState.running) return;
   mergeConfirmOpen.value = true;
 }
 async function runMerge() {
@@ -630,6 +648,8 @@ async function runMerge() {
     const res = await summarizeSelected(ids);
     if (res.made > 0) {
       exitSelectMode();
+    } else if (res.stopped) {
+      toast('已停止合并总结', 'info');
     } else if (res.error) {
       // 失败时保留选择。早退分支(未生效/正忙/不连续等)不走引擎的 try/catch,
       // 不会写 engineState.lastError,故这里主动弹 toast,避免「无事发生、无报错」。
@@ -1004,13 +1024,13 @@ provide(SUMMARY_CTX, {
           v-if="!selectMode"
           class="bbs-btn bbs-btn-sm bbs-resummary-btn"
           type="button"
-          :disabled="resummaryRunning || engineState.running"
-          title="检测摘要是否达到总结阈值,达到则立即总结一次"
+          :disabled="!resummaryRunning && engineState.running"
+          :title="resummaryRunning ? '正在总结,点击停止' : '检测摘要是否达到总结阈值,达到则立即总结一次'"
           @click="doResummarize"
         >
-          <span v-if="resummaryRunning" class="bbs-pending-spin"></span>
+          <span v-if="resummaryRunning" class="bbs-stop-spin"><span class="bbs-pending-spin"></span><i></i></span>
           <Icon v-else name="bolt" />
-          <span class="bbs-btn-label">立即总结</span>
+          <span class="bbs-btn-label">{{ resummaryRunning ? '停止总结' : '立即总结' }}</span>
         </button>
       </div>
     </div>
@@ -1063,11 +1083,12 @@ provide(SUMMARY_CTX, {
           :key="f"
           class="bbs-pending-chip"
           type="button"
-          :disabled="engineState.running || summarizingFloor !== null || batchState.running"
-          :title="`对楼层 #${f} 生成摘要`"
+          :class="{ 'is-running': summarizingFloor === f }"
+          :disabled="summarizingFloor !== f && (engineState.running || summarizingFloor !== null || batchState.running)"
+          :title="summarizingFloor === f ? `正在生成楼层 #${f} 的摘要,点击停止` : `对楼层 #${f} 生成摘要`"
           @click="summarizeOne(f)"
         >
-          <span v-if="summarizingFloor === f" class="bbs-pending-spin"></span>
+          <span v-if="summarizingFloor === f" class="bbs-stop-spin"><span class="bbs-pending-spin"></span><i></i></span>
           <template v-else>#{{ f }}</template>
         </button>
       </div>
@@ -1081,7 +1102,7 @@ provide(SUMMARY_CTX, {
       @confirm="runBatchBackfill"
     >
       共 {{ pendingFloors.length }} 个未摘楼层,将按内容量分批、逐批串行补摘(比逐楼省 token、更快)。
-      过程中可随时取消(会在当前这批完成后停下)。继续?
+      过程中可随时取消(立即停止,已补完的楼层保留)。继续?
     </ConfirmDialog>
 
     <!-- 当前状态 -->
@@ -1225,12 +1246,13 @@ provide(SUMMARY_CTX, {
       <button
         class="bbs-btn bbs-btn-sm bbs-btn-primary"
         type="button"
-        :disabled="!canMerge || merging || deleting || engineState.running"
+        :disabled="!merging && (!canMerge || deleting || engineState.running)"
+        :title="merging ? '正在合并总结,点击停止' : undefined"
         @click="openMergeConfirm"
       >
-        <span v-if="merging" class="bbs-pending-spin"></span>
+        <span v-if="merging" class="bbs-stop-spin"><span class="bbs-pending-spin"></span><i></i></span>
         <Icon v-else name="plans" />
-        合并总结
+        {{ merging ? '停止合并' : '合并总结' }}
       </button>
     </div>
 
@@ -1830,6 +1852,23 @@ provide(SUMMARY_CTX, {
   border-top-color: var(--bbs-accent);
   border-radius: 50%;
   animation: bbs-pending-rot 0.7s linear infinite;
+}
+/* 可停止的转圈:环在转,中心小方块不转,提示「点我停止」 */
+.bbs-stop-spin {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.bbs-stop-spin > i {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: var(--bbs-accent);
+}
+.bbs-pending-chip.is-running {
+  cursor: pointer;
 }
 @keyframes bbs-pending-rot {
   to {
