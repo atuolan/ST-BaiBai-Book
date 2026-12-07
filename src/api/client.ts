@@ -293,12 +293,27 @@ export function mainApiAvailable(): boolean {
  * ⚠️ 这条路径的请求体由 ST 构造,带不上 `tool_choice: 'none'`,第三方 fetch 拦截器
  * (如防截断脚本)仍可能改写它。摘要/重摘要尽量指派副 API 渠道,走 buildRequestBody 那条路。
  */
-export async function requestViaMainApi(messages: ChatMsg[], _opts: RequestOptions = {}): Promise<string> {
+export async function requestViaMainApi(messages: ChatMsg[], opts: RequestOptions = {}): Promise<string> {
   const ctx = getContext();
   if (typeof ctx?.generateRaw !== 'function') {
     throw new ApiError('当前 ST 版本不支持 generateRaw,无法跟随主 API');
   }
-  const content = (await ctx.generateRaw({ prompt: messages, responseLength: MAIN_API_RESPONSE_LENGTH }))?.trim();
+  // generateRaw 不收 signal,也不能调 ST 的 stopGeneration(会连主聊天生成一起停)。
+  // 只能与中止信号赛跑:停止后立刻放行调用方,后台那次请求的结果直接丢弃。
+  const signal = opts.signal;
+  if (signal?.aborted) throw new ApiError('已停止生成');
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new ApiError('已停止生成'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  let raw: string | undefined;
+  try {
+    raw = await Promise.race([ctx.generateRaw({ prompt: messages, responseLength: MAIN_API_RESPONSE_LENGTH }), aborted]);
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+  }
+  const content = raw?.trim();
   if (!content) throw new ApiError('主 API 返回空内容');
   return content;
 }
