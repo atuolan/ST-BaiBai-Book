@@ -40,6 +40,11 @@ export const engineState = reactive({
   lastRunAt: 0,
   /** 最近一次任务是被用户手动停止的(UI 据此不弹「失败」提示);每次新任务开始复位 */
   stopped: false,
+  /**
+   * 正在发「总结」请求(checkResummary 连锁)。单楼摘要落叶后会在同一把 busy 锁内接着总结,
+   * 此时该楼已不在待摘列表、其余楼又被锁住——UI 须据此显示「总结中」,否则看起来像卡死。
+   */
+  resummarizing: false,
 });
 
 /** 用户手动停止生成时抛出;各 catch 据此区分「停止」与「失败」,停止不写 lastError。 */
@@ -1046,6 +1051,8 @@ async function sendAndParse<T>(
  */
 interface RunSummaryOptions {
   replaceLeaf?: LeafExtra;
+  /** 内部:叶子已落地(后续可能还要连锁总结)。runSummary 借此提前释放单楼转圈状态。 */
+  onLeafDone?: () => void;
   checkResummary?: boolean;
   /** 内部启动屏障:摘要上下文准备完毕、即将调用 API 时触发。 */
   onRequestStart?: () => void;
@@ -1061,15 +1068,19 @@ export function runSummary(aiFloor: number, options: RunSummaryOptions = {}): Pr
     floorBackfillState.floor = aiFloor;
     floorBackfillState.chatId = chatId;
   }
-  const p = runSummaryInner(aiFloor, options).finally(() => {
+  const releaseFloorState = () => {
+    if (floorBackfillOwnerRunId !== runId) return;
+    floorBackfillOwnerRunId = null;
+    floorBackfillState.running = false;
+    floorBackfillState.floor = null;
+    floorBackfillState.chatId = '';
+  };
+  // 叶子落地即释放单楼转圈:之后的连锁总结由 engineState.resummarizing 表示,
+  // 不再挂在一个已从待摘列表消失的楼层上。
+  const p = runSummaryInner(aiFloor, { ...options, onLeafDone: releaseFloorState }).finally(() => {
     const ownsCurrentRun = currentRun === p;
     if (ownsCurrentRun) currentRun = null;
-    if (floorBackfillOwnerRunId === runId) {
-      floorBackfillOwnerRunId = null;
-      floorBackfillState.running = false;
-      floorBackfillState.floor = null;
-      floorBackfillState.chatId = '';
-    }
+    releaseFloorState();
   });
   currentRun = p;
   return p;
@@ -1292,6 +1303,7 @@ async function runSummaryInner(aiFloor: number, options: RunSummaryOptions = {})
   engineState.lastError = '';
   try {
     await summarizeFloorWork(chat, aiFloor, sender, options);
+    options.onLeafDone?.();
     // 摘要积累到阈值则触发总结
     if (options.checkResummary !== false) await checkResummary();
   } catch (e) {
@@ -1631,6 +1643,14 @@ function rootsAtLevel(level: number, chat: STMessage[]): RootView[] {
  * 一次调用会向上连锁(加叶子→可能生 L1→可能生 L2…),按各层阈值递归。
  */
 export async function checkResummary(): Promise<number> {
+  try {
+    return await checkResummaryInner();
+  } finally {
+    engineState.resummarizing = false;
+  }
+}
+
+async function checkResummaryInner(): Promise<number> {
   if (!engineActiveHere()) return 0;
   const ctx = getContext();
   if (!ctx) return 0;
@@ -1663,6 +1683,7 @@ export async function checkResummary(): Promise<number> {
     // 传**输出层级**(level+1):L1(普通总结,300-500字)/ L2+(二次总结,字数随输入动态)
     const prompt = buildResummaryPrompt({ user: ctx.name1, char: ctx.name2, content, level: level + 1 });
 
+    engineState.resummarizing = true;
     try {
       const jb = apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
       const messages: ChatMsg[] = [];
