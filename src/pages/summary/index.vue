@@ -276,9 +276,12 @@ const injectionTokenEstimate = computed(() => {
   };
 });
 
+// 自动连锁(单楼摘要落叶后达阈值)的总结也算「总结中」:按钮同样显示转圈、可点停止
+const resummaryBusy = computed(() => resummaryRunning.value || engineState.resummarizing);
+
 async function doResummarize() {
   // 运行中再点 = 停止
-  if (resummaryRunning.value) {
+  if (resummaryBusy.value) {
     stopSummary();
     return;
   }
@@ -1024,13 +1027,13 @@ provide(SUMMARY_CTX, {
           v-if="!selectMode"
           class="bbs-btn bbs-btn-sm bbs-resummary-btn"
           type="button"
-          :disabled="!resummaryRunning && engineState.running"
-          :title="resummaryRunning ? '正在总结,点击停止' : '检测摘要是否达到总结阈值,达到则立即总结一次'"
+          :disabled="!resummaryBusy && engineState.running"
+          :title="resummaryBusy ? '正在总结,点击停止' : '检测摘要是否达到总结阈值,达到则立即总结一次'"
           @click="doResummarize"
         >
-          <span v-if="resummaryRunning" class="bbs-stop-spin"><span class="bbs-pending-spin"></span><i></i></span>
+          <span v-if="resummaryBusy" class="bbs-stop-spin"><span class="bbs-pending-spin"></span><i></i></span>
           <Icon v-else name="bolt" />
-          <span class="bbs-btn-label">{{ resummaryRunning ? '停止总结' : '立即总结' }}</span>
+          <span class="bbs-btn-label">{{ resummaryBusy ? '停止总结' : '立即总结' }}</span>
         </button>
       </div>
     </div>
@@ -1059,8 +1062,14 @@ provide(SUMMARY_CTX, {
           <Icon name="summary" />未摘要楼层
         </span>
         <!-- 批量补摘:把全部未摘楼层分块串行补完(省 token、减请求);批量进行中显示进度+取消 -->
+        <!-- 单楼摘要落叶后自动连锁的总结:楼层已出列、其余楼被锁,须明示「总结中」并可停止,否则像卡死 -->
+        <span v-if="engineState.resummarizing && !batchState.running" class="bbs-batch-progress">
+          <span class="bbs-pending-spin"></span>
+          总结中…
+          <button class="bbs-batch-cancel" type="button" @click="stopSummary">停止</button>
+        </span>
         <button
-          v-if="!batchState.running"
+          v-else-if="!batchState.running"
           class="bbs-btn bbs-btn-sm bbs-batch-btn"
           type="button"
           :disabled="engineState.running || summarizingFloor !== null"
@@ -1085,7 +1094,7 @@ provide(SUMMARY_CTX, {
           type="button"
           :class="{ 'is-running': summarizingFloor === f }"
           :disabled="summarizingFloor !== f && (engineState.running || summarizingFloor !== null || batchState.running)"
-          :title="summarizingFloor === f ? `正在生成楼层 #${f} 的摘要,点击停止` : `对楼层 #${f} 生成摘要`"
+          :title="summarizingFloor === f ? `正在生成楼层 #${f} 的摘要,点击停止` : engineState.resummarizing ? '正在总结,完成后可继续补摘' : `对楼层 #${f} 生成摘要`"
           @click="summarizeOne(f)"
         >
           <span v-if="summarizingFloor === f" class="bbs-stop-spin"><span class="bbs-pending-spin"></span><i></i></span>
